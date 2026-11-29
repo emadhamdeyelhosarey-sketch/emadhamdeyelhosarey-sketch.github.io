@@ -1521,12 +1521,11 @@
                     window.currentFirebaseUser = { uid: matchedLocal.uid, email: matchedLocal.email };
                     window.currentUserProfile = { ...matchedLocal, role: matchedLocal.role || 'employee' };
                     window.allUsersList = [window.currentUserProfile];
-                    const existingLocalTasks = window._rawTasks.filter(t => t.assignedTo === matchedLocal.uid);
-                    window.setRawTasks(existingLocalTasks.length ? existingLocalTasks : (window.DEFAULT_INITIAL_TASKS || []).filter(t => t.assignedTo === matchedLocal.uid));
+                    try { await signInAnonymously(auth); } catch (_) {}
                     document.getElementById('loginScreenOverlay')?.classList.add('hidden');
                     document.getElementById('protectedAppContainer')?.classList.remove('hidden');
                     window.applyRoleBasedUI(window.currentUserProfile);
-                    window.renderAll();
+                    window.startEmployeeCloudSync(window.currentUserProfile);
                     window.startLiveTimers();
                     window.showToast(`مرحباً بك، ${matchedLocal.name}`);
                 } else {
@@ -1535,6 +1534,56 @@
             } finally {
                 btn.disabled = false;
             }
+        };
+
+        // مزامنة مهام الموظف من السحابة عبر المعرّف أو البريد أو الاسم
+        window.startEmployeeCloudSync = function(profile) {
+            if (unsubscribeTasks) { unsubscribeTasks(); unsubscribeTasks = null; }
+            const defMatch = (window.DEFAULT_13_EMPLOYEES || []).find(
+                e => (e.email && profile.email && e.email.toLowerCase() === profile.email.toLowerCase()) ||
+                     (e.username && profile.username && e.username.toLowerCase() === profile.username.toLowerCase()) ||
+                     e.name === profile.name
+            );
+            const validIds = new Set([profile.uid, defMatch?.uid, profile.email?.toLowerCase(), profile.name].filter(Boolean));
+
+            unsubscribeTasks = onSnapshot(collection(db, "tasks"), (snap) => {
+                const allCloudTasks = [];
+                snap.forEach(d => allCloudTasks.push({ id: d.id, ...d.data() }));
+                const sourceList = allCloudTasks.length ? allCloudTasks : (window.DEFAULT_INITIAL_TASKS || []);
+                const myTasks = sourceList.filter(t =>
+                    validIds.has(t.assignedTo) ||
+                    (t.assignedEmail && validIds.has(t.assignedEmail.toLowerCase())) ||
+                    (t.assignedName && validIds.has(t.assignedName))
+                );
+                window.setRawTasks(myTasks);
+                window.updateSaveStatusBadge('saved');
+                if (typeof window.renderAll === 'function') window.renderAll();
+            }, () => {
+                const fallbackList = (window._rawTasks.length ? window._rawTasks : (window.DEFAULT_INITIAL_TASKS || []))
+                    .filter(t => validIds.has(t.assignedTo));
+                window.setRawTasks(fallbackList);
+                window.updateSaveStatusBadge('error');
+                if (typeof window.renderAll === 'function') window.renderAll();
+            });
+        };
+
+        // تسجيل الخروج الكامل من المنصة ومن Firebase Auth
+        window.signOutFromApp = async function() {
+            if (unsubscribeTasks) { unsubscribeTasks(); unsubscribeTasks = null; }
+            if (unsubscribeUsers) { unsubscribeUsers(); unsubscribeUsers = null; }
+            if (unsubscribeNotifications) { unsubscribeNotifications(); unsubscribeNotifications = null; }
+            window.currentFirebaseUser = null;
+            window.currentUserProfile = null;
+            window.allUsersList = [];
+            window.sharedTasksList = [];
+            window._rawTasks = [];
+            try { await signOut(auth); } catch (_) {}
+            document.getElementById('userDropdown')?.classList.add('hidden');
+            document.getElementById('protectedAppContainer')?.classList.add('hidden');
+            document.getElementById('loginScreenOverlay')?.classList.remove('hidden');
+            const passInput = document.getElementById('loginEmpPassword');
+            if (passInput) passInput.value = '';
+            if (typeof window.showToast === 'function') window.showToast("تم تسجيل الخروج بنجاح");
         };
 
         window.handleForgotPassword = async function() {
@@ -1663,21 +1712,21 @@
                 }
 
                 if (unsubscribeTasks) unsubscribeTasks();
-                const tasksQuery = window.currentUserProfile.role === 'admin'
-                    ? collection(db, "tasks")
-                    : query(collection(db, "tasks"), where("assignedTo", "==", user.uid));
-
-                unsubscribeTasks = onSnapshot(tasksQuery, (snap) => {
-                    const list = [];
-                    snap.forEach(d => list.push({ id: d.id, ...d.data() }));
-                    window.setRawTasks(list.length ? list : (window.DEFAULT_INITIAL_TASKS || []));
-                    window.updateSaveStatusBadge('saved');
-                    if (typeof window.renderAll === 'function') window.renderAll();
-                }, () => {
-                    window.setRawTasks(window.DEFAULT_INITIAL_TASKS || []);
-                    window.updateSaveStatusBadge('error');
-                    window.renderAll();
-                });
+                if (window.currentUserProfile.role === 'admin') {
+                    unsubscribeTasks = onSnapshot(collection(db, "tasks"), (snap) => {
+                        const list = [];
+                        snap.forEach(d => list.push({ id: d.id, ...d.data() }));
+                        window.setRawTasks(list.length ? list : (window.DEFAULT_INITIAL_TASKS || []));
+                        window.updateSaveStatusBadge('saved');
+                        if (typeof window.renderAll === 'function') window.renderAll();
+                    }, () => {
+                        window.setRawTasks(window.DEFAULT_INITIAL_TASKS || []);
+                        window.updateSaveStatusBadge('error');
+                        window.renderAll();
+                    });
+                } else {
+                    window.startEmployeeCloudSync(window.currentUserProfile);
+                }
 
                 if (typeof window.startLiveTimers === 'function') window.startLiveTimers();
             } catch (_) {
@@ -3009,6 +3058,7 @@
             event.preventDefault();
             const title = document.getElementById('newTaskTitle').value.trim();
             const assignedTo = document.getElementById('newTaskAssignee').value;
+            const assignedEmp = (window.allUsersList || []).find(u => u.uid === assignedTo);
             const dept = document.getElementById('newTaskDept').value;
             const durationVal = Math.max(1, parseInt(document.getElementById('newTaskDurationVal').value, 10) || 1);
             const durationUnit = document.getElementById('newTaskDurationUnit').value;
@@ -3023,6 +3073,8 @@
                 id: "TSK-" + Math.floor(100 + Math.random() * 900),
                 title,
                 assignedTo,
+                assignedEmail: assignedEmp?.email || '',
+                assignedName: assignedEmp?.name || '',
                 dept,
                 durationVal,
                 durationUnit,
